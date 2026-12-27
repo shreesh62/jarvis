@@ -1,0 +1,194 @@
+name: windows-proof
+
+# Real-Windows proof without Shreesh's PC: fresh
+# windows-latest Server runner, no secrets, no API keys,
+# no sends, voice off, dry-run.  Honest limits: no
+# Profile 1, no logged-in Spotify/RustyFiles/desktop
+# session -- those stay PC-round proof.
+on:
+  workflow_dispatch:
+  push:
+    branches: [jarvis-complete-v1]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FRIDAY_DRY_RUN: "1"
+  JARVIS_DRY_RUN: "1"
+  JARVIS_DISABLE_VOICE_AUTOSTART: "1"
+  PYTHONUTF8: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  probe:
+    name: windows probe + compile + installer dry-run
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-windows.txt
+            requirements-dev.txt
+            constraints.txt
+      - name: Install free deps (core+dev strict)
+        run: >
+          python -m pip install -c constraints.txt
+          -r requirements.txt -r requirements-dev.txt
+      - name: Install Windows-native deps (best effort, logged)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python -m pip install -c constraints.txt `
+            -r requirements-windows.txt `
+            > windows-deps.log 2>&1
+          $code = $LASTEXITCODE
+          Get-Content windows-deps.log -Tail 20
+          Write-Host "windows-native deps exit: $code"
+          exit 0
+      - name: Windows host probe
+        run: >
+          python scripts/windows_runner_probe.py
+          > windows-probe.json; cat windows-probe.json
+        shell: pwsh
+      - name: Panel boot probe (voice off)
+        run: >
+          python scripts/windows_panel_boot_probe.py
+          > panel-boot.json; cat panel-boot.json
+        shell: pwsh
+      - name: Install pinned agent-desktop substrate
+        shell: pwsh
+        run: |
+          npm install -g agent-desktop@1.4.1
+          agent-desktop version
+      - name: Substrate trial behind executor_core
+        shell: pwsh
+        env:
+          JARVIS_REQUIRE_AGENT_DESKTOP: "1"
+        run: |
+          python scripts/windows_substrate_trial.py `
+            > substrate-trial.json 2>&1
+          $code = $LASTEXITCODE
+          Get-Content substrate-trial.json
+          exit $code
+      - name: Compile all
+        run: python -m compileall -q friday jarvis scripts main.py start_jarvis.py
+      - name: Installer dry-run
+        run: python scripts/build_installer.py --dry-run
+      - name: Collect tests
+        run: >
+          python -m pytest --collect-only -q
+          > collect.log 2>&1; tail -5 collect.log
+        shell: pwsh
+      - name: Upload probe artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-probe
+          path: |
+            windows-probe.json
+            panel-boot.json
+            substrate-trial.json
+            windows-deps.log
+            collect.log
+          if-no-files-found: ignore
+
+  test-shards:
+    name: full suite shard ${{ matrix.shard }}/8
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-windows.txt
+            requirements-dev.txt
+            constraints.txt
+      - name: Install free deps (core+dev strict)
+        run: >
+          python -m pip install -c constraints.txt
+          -r requirements.txt -r requirements-dev.txt
+      - name: Install Windows-native deps (best effort, logged)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python -m pip install -c constraints.txt `
+            -r requirements-windows.txt `
+            > windows-deps.log 2>&1
+          $code = $LASTEXITCODE
+          Get-Content windows-deps.log -Tail 20
+          Write-Host "windows-native deps exit: $code"
+          exit 0
+      - name: Run shard
+        shell: pwsh
+        run: |
+          # Balance shards by total test-file bytes (greedy
+          # longest-processing-time assignment, deterministic
+          # tie-breaks) instead of alphabetical modulo: modulo
+          # reshuffles every shard whenever one file is added
+          # early in the alphabet and can cluster the heavy
+          # holdout files. Every test file lands in exactly
+          # one shard; execution order inside a shard stays
+          # alphabetical. Run8 evidence: shard sums predicted
+          # from per-file junit durations were 525-1290s under
+          # modulo vs 594-1116s under byte-LPT.
+          $root = (Get-Location).Path
+          $files = Get-ChildItem tests -Recurse -Filter "test_*.py" |
+            Sort-Object @{ Expression = "Length"; Descending = $true },
+              FullName
+          $loads = @(0L) * 8
+          $mine = @()
+          foreach ($file in $files) {
+            $target = 0
+            for ($k = 1; $k -lt 8; $k++) {
+              if ($loads[$k] -lt $loads[$target]) { $target = $k }
+            }
+            $loads[$target] += $file.Length
+            if ($target -eq ${{ matrix.shard }}) {
+              $mine += $file.FullName.Substring($root.Length + 1)
+            }
+          }
+          $shard = @($mine | Sort-Object)
+          Write-Host "shard ${{ matrix.shard }}: $($shard.Count) files, $($loads[${{ matrix.shard }}]) bytes (loads: $($loads -join ', '))"
+          $shard | Out-File shard-files.txt
+          # python -u + a cmd-level redirect: dots reach the
+          # log file as they are written, so a cancelled job
+          # still leaves its exact progress (pwsh redirection
+          # is line-oriented and drops the partial dot line).
+          # --timeout is a per-test hang guard only: the
+          # slowest legitimate test on Windows was ~250s
+          # before the redaction fixes, so 600s names a hang
+          # without failing slow-but-real tests, and the rest
+          # of the shard still runs and reports.
+          $quoted = ($shard | ForEach-Object { '"' + $_ + '"' }) -join " "
+          cmd /c "python -u -m pytest $quoted -q -p no:cacheprovider --timeout=600 --durations=50 --junitxml=shard-${{ matrix.shard }}.xml > shard-${{ matrix.shard }}.log 2>&1"
+          $code = $LASTEXITCODE
+          Get-Content shard-${{ matrix.shard }}.log -Tail 60
+          exit $code
+      - name: Upload shard artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-shard-${{ matrix.shard }}
+          path: |
+            shard-${{ matrix.shard }}.log
+            shard-${{ matrix.shard }}.xml
+            shard-files.txt
+          if-no-files-found: ignore
